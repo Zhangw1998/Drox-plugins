@@ -108,7 +108,7 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-latest
             archive_ext: tar.gz
           - platform: windows-x86_64
             os: windows-latest
@@ -127,6 +127,7 @@ jobs:
           name: java-bridge
           path: dist
       - name: Build mitmproxy + portable Frida 17 bundles
+        shell: bash
         run: |
           python scripts/build_platform_bundle.py \
             --platform "${{ matrix.platform }}" \
