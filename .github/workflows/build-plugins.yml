@@ -1,0 +1,211 @@
+name: Build Drox Plugins
+
+on:
+  workflow_dispatch:
+    inputs:
+      mitmproxy_version:
+        description: 'mitmproxy 12.x version (leave empty for latest 12.x)'
+        required: false
+        default: '12.3.2'
+      frida_version:
+        description: 'Frida 17.x version (leave empty for latest 17.x)'
+        required: false
+        default: ''
+      frida_tools_version:
+        description: 'frida-tools 14.x version (leave empty for latest 14.x)'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release tag (leave empty for plugins-YYYY.MM.DD)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      mitmproxy_version: ${{ steps.resolve.outputs.mitmproxy_version }}
+      frida_version: ${{ steps.resolve.outputs.frida_version }}
+      frida_tools_version: ${{ steps.resolve.outputs.frida_tools_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Resolve latest compatible versions
+        id: resolve
+        shell: python3 {0}
+        env:
+          IN_MITM: ${{ inputs.mitmproxy_version }}
+          IN_FRIDA: ${{ inputs.frida_version }}
+          IN_TOOLS: ${{ inputs.frida_tools_version }}
+          IN_TAG: ${{ inputs.release_tag }}
+        run: |
+          import datetime, json, os, re, urllib.request
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers={'User-Agent': 'Drox-plugins-CI'})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.loads(r.read().decode('utf-8'))
+
+          def semver_key(v):
+              return tuple(int(x) for x in v.split('.'))
+
+          def latest_pypi_major(pkg, major):
+              data = fetch_json(f'https://pypi.org/pypi/{pkg}/json')
+              versions = []
+              for ver, files in data.get('releases', {}).items():
+                  if not files:
+                      continue
+                  if re.fullmatch(rf'{major}\.\d+\.\d+', ver):
+                      versions.append(ver)
+              versions.sort(key=semver_key, reverse=True)
+              if not versions:
+                  raise RuntimeError(f'No {major}.x release found for {pkg}')
+              return versions[0]
+
+          mitm = os.environ.get('IN_MITM', '').strip()
+          if not mitm:
+              rels = fetch_json('https://api.github.com/repos/mitmproxy/mitmproxy/releases?per_page=15')
+              for rel in rels:
+                  if rel.get('prerelease') or rel.get('draft'):
+                      continue
+                  tag = rel.get('tag_name', '').lstrip('v')
+                  if re.fullmatch(r'12\.\d+\.\d+', tag):
+                      mitm = tag
+                      break
+              mitm = mitm or '12.3.2'
+
+          frida = os.environ.get('IN_FRIDA', '').strip() or latest_pypi_major('frida', 17)
+          tools = os.environ.get('IN_TOOLS', '').strip() or latest_pypi_major('frida-tools', 14)
+          tag = os.environ.get('IN_TAG', '').strip() or f"plugins-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y.%m.%d')}"
+
+          print(f'Resolved: mitmproxy={mitm}, frida={frida}, frida-tools={tools}, tag={tag}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write(f'mitmproxy_version={mitm}\n')
+              f.write(f'frida_version={frida}\n')
+              f.write(f'frida_tools_version={tools}\n')
+              f.write(f'release_tag={tag}\n')
+
+  build-java-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Bundle official frida-java-bridge for Frida 17
+        run: node scripts/build_java_bridge.mjs dist/java-bridge.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: java-bridge
+          path: dist/java-bridge.js
+
+  build-platform:
+    needs: [resolve-versions, build-java-bridge]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-14
+            archive_ext: tar.gz
+          - platform: windows-x86_64
+            os: windows-latest
+            archive_ext: zip
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            archive_ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: java-bridge
+          path: dist
+      - name: Build mitmproxy + portable Frida 17 bundles
+        run: |
+          python scripts/build_platform_bundle.py \
+            --platform "${{ matrix.platform }}" \
+            --mitmproxy-version "${{ needs.resolve-versions.outputs.mitmproxy_version }}" \
+            --frida-version "${{ needs.resolve-versions.outputs.frida_version }}" \
+            --frida-tools-version "${{ needs.resolve-versions.outputs.frida_tools_version }}" \
+            --java-bridge "dist/java-bridge.js" \
+            --out-dir "release_assets"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-${{ matrix.platform }}
+          path: release_assets/*
+
+  fetch-frida-servers:
+    needs: [resolve-versions]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror matching Android frida-server archives
+        env:
+          FRIDA_VER: ${{ needs.resolve-versions.outputs.frida_version }}
+        run: |
+          mkdir -p server_assets
+          for arch in arm64 arm x86_64; do
+            file="frida-server-${FRIDA_VER}-android-${arch}.xz"
+            url="https://github.com/frida/frida/releases/download/${FRIDA_VER}/${file}"
+            echo "Downloading ${url}"
+            curl -fL --retry 3 -o "server_assets/${file}" "${url}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frida-servers
+          path: server_assets/*.xz
+
+  publish-release:
+    needs: [resolve-versions, build-platform, fetch-frida-servers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all_artifacts
+          merge-multiple: true
+      - name: Generate plugins-manifest.json
+        run: |
+          python3 scripts/generate_manifest.py \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.resolve-versions.outputs.release_tag }}" \
+            --mitmproxy-version "${{ needs.resolve-versions.outputs.mitmproxy_version }}" \
+            --frida-version "${{ needs.resolve-versions.outputs.frida_version }}" \
+            --frida-tools-version "${{ needs.resolve-versions.outputs.frida_tools_version }}" \
+            --assets-dir "all_artifacts" \
+            --out "all_artifacts/plugins-manifest.json"
+          cat all_artifacts/plugins-manifest.json
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-versions.outputs.release_tag }}
+          MITM_VER: ${{ needs.resolve-versions.outputs.mitmproxy_version }}
+          FRIDA_VER: ${{ needs.resolve-versions.outputs.frida_version }}
+          TOOLS_VER: ${{ needs.resolve-versions.outputs.frida_tools_version }}
+        run: |
+          NOTES=$(cat <<EOF
+          ## Drox 适配插件包 (${TAG})
+
+          - **mitmproxy**: \`v${MITM_VER}\` (适配范围 \`>=12.0.0, <13.0.0\`)
+          - **Frida**: \`v${FRIDA_VER}\` + \`frida-tools v${TOOLS_VER}\` + 预编译 \`frida-java-bridge\` (适配范围 \`>=17.0.0, <18.0.0\`)
+          - **支持平台**: \`macos-arm64\` / \`windows-x86_64\` / \`linux-x86_64\`
+
+          ### 使用方式
+          1. **推荐**：直接在 Drox 桌面端「网络抓包」或「动态 Hook」页点击 **一键下载安装**（自动校验 SHA-256）。
+          2. **离线安装**：下载对应平台的二合一合包 \`drox-plugins-<platform>.(tar.gz|zip)\`，直接拖入 Drox 窗口即可一次性装好 mitmproxy 与 Frida 17。
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" all_artifacts/* --clobber
+            gh release edit "${TAG}" --title "Drox Plugins ${TAG}" --notes "${NOTES}" --latest
+          else
+            gh release create "${TAG}" all_artifacts/* \
+              --title "Drox Plugins ${TAG}" \
+              --notes "${NOTES}" \
+              --latest
+          fi
