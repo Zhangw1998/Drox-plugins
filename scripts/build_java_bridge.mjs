@@ -16,7 +16,7 @@ try {
     path.join(tmpDir, 'package.json'),
     JSON.stringify({ name: 'drox-java-bridge-builder', private: true }, null, 2),
   );
-  execSync('npm install --no-audit --no-fund frida-java-bridge@latest esbuild@latest', {
+  execSync('npm install --no-audit --no-fund frida-java-bridge@latest buffer@latest esbuild@latest', {
     cwd: tmpDir,
     stdio: 'inherit',
   });
